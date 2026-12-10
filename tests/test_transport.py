@@ -8,6 +8,14 @@ from zeus_cli.main import main
 from zeus_cli.transport import BrowserTransport, ORIGIN, parse_eval_output
 
 
+def browsers(home, name="zeus-live"):
+    return (
+        "### Browsers\n- other:\n  - status: open\n\n### Browser servers available for attach\n"
+        f'- browser "other":\n  - data-dir: {home}/.playwright-cli-profiles/other\n'
+        f'- browser "{name}":\n  - browser: chromium\n  - data-dir: {home}/.playwright-cli-profiles/zeus.tongdun.cn\n'
+    )
+
+
 def completed(args, value, status=0):
     text = f"### Result\n{json.dumps(value, indent=2)}\n### Ran Playwright code\n脚本\n"
     return subprocess.CompletedProcess(args, status, text, "")
@@ -50,20 +58,20 @@ def test_write_guard_before_any_subprocess(method, path, allowed):
     {"kind": "response", "status": 401}, {"kind": "response", "status": 403},
     {"kind": "response", "status": 302},
 ])
-def test_auth_failure_exits_3(failure, capsys):
+def test_auth_failure_exits_3(failure, capsys, tmp_path):
     responses = iter([
         {"kind": "user", "user": {"username": "demo", "realname": "", "tenantId": "tongdun"}},
         failure,
     ])
     def runner(args, **kwargs):
-        if args[0] == "agent-login":
-            return subprocess.CompletedProcess(args, 0, "live\n" if failure else "", "")
+        if args[1] == "list":
+            return subprocess.CompletedProcess(args, 0, browsers(tmp_path) if failure else "", "")
         return completed(args, next(responses))
 
-    assert main(["auth", "status", "--format", "json"], transport=BrowserTransport(runner=runner)) == 3
+    assert main(["auth", "status", "--format", "json"], transport=BrowserTransport(runner=runner, home=tmp_path)) == 3
     out = capsys.readouterr()
     assert json.loads(out.out) == {"authenticated": False}
-    assert "agent-login https://zeus.tongdun.cn" in out.err
+    assert "zeus-cli auth login" in out.err
 
 
 def test_auth_status_and_json_encoded_eval(tmp_path, capsys):
@@ -73,9 +81,9 @@ def test_auth_status_and_json_encoded_eval(tmp_path, capsys):
         assert kwargs["cwd"] == tmp_path
         assert isinstance(args, list) and not kwargs.get("shell")
         calls.append(args)
-        if args[0] == "agent-login":
-            assert args == ["agent-login", "--live", ORIGIN]
-            return subprocess.CompletedProcess(args, 0, "zeus-live\n", "")
+        if args[1] == "list":
+            assert args == ["playwright-cli", "list", "--all"]
+            return subprocess.CompletedProcess(args, 0, browsers(tmp_path), "")
         assert args[:3] == ["playwright-cli", "-s=zeus-live", "eval"]
         params, _ = json.JSONDecoder().raw_decode(args[3].split("const params = ", 1)[1])
         assert params["origin"] == ORIGIN and params["userKey"] == "zeusUser"
@@ -94,15 +102,33 @@ def test_auth_status_and_json_encoded_eval(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("method,attempts", [("GET", 2), ("POST", 1)])
-def test_network_retry_only_for_get(method, attempts):
+def test_network_retry_only_for_get(method, attempts, tmp_path):
     evaluations = []
     def runner(args, **kwargs):
-        if args[0] == "agent-login":
-            return subprocess.CompletedProcess(args, 0, "zeus-live\n", "")
+        if args[1] == "list":
+            return subprocess.CompletedProcess(args, 0, browsers(tmp_path), "")
         evaluations.append(args)
         raise subprocess.TimeoutExpired(args, kwargs["timeout"])
 
-    transport = BrowserTransport(runner=runner)
+    transport = BrowserTransport(runner=runner, home=tmp_path)
     with pytest.raises(NetworkError):
         transport.request(method, "/ticket/tickets/", allow_write=method == "POST")
     assert len(evaluations) == attempts
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_login_opens_window_once(live, tmp_path, capsys):
+    opened = []
+    def runner(args, **kwargs):
+        if args[1] == "list":
+            return subprocess.CompletedProcess(args, 0, browsers(tmp_path) if live else "", "")
+        assert kwargs["stdout"] == subprocess.DEVNULL
+        opened.append(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    transport = BrowserTransport(runner=runner, home=tmp_path)
+    assert main(["auth", "login"], transport=transport) == 0
+    assert len(opened) == (0 if live else 1)
+    if opened:
+        assert opened[0][-2:] == ["--profile", str(transport.profile)] and ORIGIN in opened[0]
+    assert "登录窗口" in capsys.readouterr().out

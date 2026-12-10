@@ -44,6 +44,7 @@ def build_parser():
     commands = parser.add_subparsers(dest="command", title="命令")
     auth = commands.add_parser("auth", parents=[options], help="验证 Zeus 登录")
     actions = auth.add_subparsers(dest="action", title="子命令", required=True)
+    actions.add_parser("login", parents=[options], help="打开浏览器窗口登录 Zeus")
     actions.add_parser("status", parents=[options], help="验证登录并显示当前用户和租户")
 
     gitlab = commands.add_parser("gitlab", parents=[options], help="扫描、校验或申请 GitLab 仓库权限")
@@ -80,6 +81,9 @@ def _summary(counts, labels):
 
 
 def render_text(result, args):
+    if args.command == "auth" and "opened" in result:
+        first = "已打开登录窗口" if result["opened"] else "登录窗口已经开着"
+        return f"{first}，请在窗口里登录 Zeus。登录后窗口别关（可以最小化），再运行 zeus-cli auth status 确认。"
     if args.command == "auth":
         if not result["authenticated"]:
             return "Zeus 登录无效"
@@ -154,7 +158,10 @@ def _run(args, transport):
                 raise ConfigError("--plan 需与 --submit 一起使用")
         manifest = load_manifest(args.file)
 
-    api = ZeusAPI(BrowserTransport() if transport is None else transport)
+    transport = BrowserTransport() if transport is None else transport
+    if args.command == "auth" and args.action == "login":
+        return {"opened": transport.open_login()}, None, 0
+    api = ZeusAPI(transport)
     if args.command == "auth":
         api.ticket_page(page_size=1)
         return {"authenticated": True, **vars(api.user)}, None, 0
@@ -185,7 +192,7 @@ def main(argv=None, *, transport=None):
             print(error, file=sys.stderr)
         return code
     except CliError as exc:
-        if isinstance(exc, AuthError) and args.command == "auth":
+        if isinstance(exc, AuthError) and args.command == "auth" and args.action == "status":
             _emit({"authenticated": False}, args)
         print(str(exc), file=sys.stderr)
         return exc.exit_code

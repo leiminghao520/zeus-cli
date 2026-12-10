@@ -10,7 +10,7 @@ class AuthError(CliError):
     exit_code = 3
 
     def __init__(self, reason):
-        super().__init__(f"{reason}。请运行 agent-login https://zeus.tongdun.cn 后重试。")
+        super().__init__(f"{reason}。请运行 zeus-cli auth login 登录后重试。")
 
 
 class NotFoundError(CliError):

@@ -1,80 +1,170 @@
 # zeus-cli
 
-通过已登录的 Zeus 浏览器会话查询个人工单，校验 GitLab 仓库并申请权限。
+在终端里批量申请 GitLab 仓库权限，不用在 Zeus 页面上一条条填。
 
-## 安装与登录
+它能做三件事：
 
-需要 Python 3.9+、Git，以及 PATH 中的 `agent-login` 和 `playwright-cli`。运行依赖只有 PyYAML。
+- 扫描本地代码目录，找出新 GitLab（`gitlab.tongdun.com`）上你访问不到的仓库
+- 把这些仓库合成一张“Gitlab 权限申请”工单，先预览再提交
+- 查看自己提交的工单和审批状态
 
-```sh
-python3 -m venv .venv
+请求都通过你自己登录的浏览器窗口发出，用的是你本人的 Zeus 权限。工具不读取、不保存 Cookie、Token 或密码。
+
+## 安装
+
+目前支持 macOS，需要连上公司网络。先装好：
+
+| 依赖 | 说明 |
+| --- | --- |
+| Google Chrome | 用来登录 Zeus |
+| Python 3.9 以上 | 运行本工具 |
+| Node.js 20 以上 | 运行 playwright-cli |
+| Git | 扫描和下载仓库 |
+
+然后依次运行（下载仓库需要先向作者要访问权限）：
+
+```bash
+npm install -g @playwright/cli@0.1.25
+```
+
+```bash
+git clone https://github.com/leiminghao520/zeus-cli.git
+```
+
+```bash
+cd zeus-cli && python3 -m venv .venv && .venv/bin/pip install .
+```
+
+```bash
 source .venv/bin/activate
-python3 -m pip install -e .
-agent-login https://zeus.tongdun.cn
+```
+
+每次新开终端，都要在 `zeus-cli` 目录里重新运行最后一条，才能直接用 `zeus-cli` 命令。
+
+## 登录
+
+```bash
+zeus-cli auth login
+```
+
+在弹出的 Chrome 窗口里登录，登录完停在 Zeus 页面。**用完之前别关这个窗口**，可以最小化。然后确认：
+
+```bash
 zeus-cli auth status
 ```
 
-在打开的窗口中完成登录，并将会话停留在 Zeus 页面。命令通过 `agent-login --live` 找到会话，在页面中向 Zeus 发送同源请求。工具只取 `zeusUser` 的 `username`、`realname` 和 `tenantId`，不会读取、保存或输出 Cookie 或 Token。
+看到“Zeus 登录有效”和自己的账号就可以了。
 
-## 使用
+## 申请仓库权限
 
-```sh
-zeus-cli gitlab scan ~/Code --out repos-scan.yml
-zeus-cli gitlab check --file repos.yml
-zeus-cli gitlab apply --file repos.yml
-zeus-cli gitlab apply --file repos.yml --submit --plan <预览显示的哈希>
-zeus-cli ticket list --page-size 20
-zeus-cli ticket show 123
+### 1. 扫描出没权限的仓库
+
+把 `~/Code` 换成你放代码的目录：
+
+```bash
+zeus-cli gitlab scan ~/Code --out repos.yml
 ```
 
-所有命令默认输出文本，可加 `--format json` 输出 JSON。结果写入 stdout，错误提示写入 stderr。`ticket list` 自动翻页，`--page-size` 设置每页请求条数。
+扫描靠本机 Git 判断能不能访问，所以要先能用 HTTPS 拉取 `gitlab.tongdun.com` 的代码。没配置过的话，所有仓库都会显示“访问不到”。
 
-### 扫描与清单
+### 2. 修改清单
 
-扫描起始目录及其下四层目录，跳过 `node_modules`，只收集 origin 指向 `gitlab.tongdun.cn` 或 `gitlab.tongdun.com` 的仓库。按组和项目去重后，用八路并发在 `gitlab.tongdun.com` 上执行 `git ls-remote`。报告中的地址剥离了原始凭据。Git 使用本机的 Git 凭据配置，探测期间禁用终端交互。
-
-`--out` 创建新文件，只写入确认访问不到的仓库，并留空 `reason` 供填写。网络或探测错误会单独列出，此时命令返回 5。目标清单已存在时返回 2。
+打开 `repos.yml`，填上申请理由，删掉不需要的仓库。也可以不扫描，自己照着写：
 
 ```yaml
-reason: 客户项目日常开发与维护
-access: rw
-validity: sixMonth
-maintainer: false
+reason: 客户项目日常开发维护    # 必填，审批人会看到
+access: rw                     # rw 读写，r 只读
+validity: sixMonth             # sixMonth 六个月，threeMonth 三个月
+maintainer: false              # 是否申请 maintainer
 items:
-  - app/turing
-  - {repo: module/example, access: r, validity: threeMonth}
+  - app/turing                 # 组名/项目名
+  - {repo: app/bifrost, access: r}   # 单独给某个仓库改权限
 ```
 
-- `reason` 必填，默认权限是 `rw`，有效期是 `sixMonth`，`maintainer` 默认为 `false`。每个条目可覆盖这三项。相同仓库在清单中只能列一次。
-- 应用推断要求应用名与项目名相同，且应用生成的仓库地址与 `repo` 完全一致。未匹配时按其它仓库校验。也可用 `application` 指定应用名，指定后地址不匹配会列为校验错误。应用租户在有 `owner__tenant` 时使用该值，缺失时取 `entity`。
-- `check` 按清单顺序校验，逐条输出 `ok`、`not_found`、`no_owner` 或 `error`，并汇总。校验报告可完整生成时返回 0，各条仓库结果以报告为准。
+### 3. 预览
 
-### 预览与提交
+```bash
+zeus-cli gitlab apply --file repos.yml
+```
 
-`apply` 默认预览。任一条目未通过时，命令列出全部校验结果并返回 2。加 `--skip-invalid` 可明确跳过未通过的条目，输出中会标记这些条目。须至少有一条通过才能生成计划哈希。
+这一步不会提交。它会逐个核对仓库，列出负责人，最后给出一个计划哈希：
 
-提交时同时传入 `--submit` 和 `--plan`，如果预览用了 `--skip-invalid`，提交时也要带上。工具重新校验清单，对最终请求体的规范化 JSON 做 SHA-256，比较前 12 位。哈希匹配后重新查询当前用户的工单，遇到等待中、审核中或处理中的 Gitlab 工单包含同一仓库时，列出重叠工单并停止。
+```text
+汇总　通过 29　未迁移或不存在 0　缺少负责人 0　校验错误 0
+计划哈希　a94c1a6f45df
+```
 
-发起 POST 前会在 `~/.zeus-cli/history/` 写入提交记录，并在收到结果后更新状态。目录权限为 `0700`，记录文件权限为 `0600`。POST 仅发送一次。超时或响应无法确认成功时，先用 `ticket list` 核对，再决定如何处理。
+有仓库没通过时会停下，处理办法见[常见问题](#常见问题)。
 
-## 退出码
+### 4. 提交
 
-| 退出码 | 含义 |
+确认预览无误后，带上哈希提交。**提交后会立刻给各仓库负责人发审批**：
+
+```bash
+zeus-cli gitlab apply --file repos.yml --submit --plan 预览里的哈希
+```
+
+清单在预览之后变过，哈希就对不上，工具会拒绝提交，重新预览即可。如果已有审批中的工单包含相同仓库，也会拒绝，避免重复打扰审批人。
+
+### 5. 查进度
+
+```bash
+zeus-cli ticket list
+```
+
+审批通过后，把本地仓库换到新地址：
+
+```bash
+git remote set-url origin https://gitlab.tongdun.com/app/turing.git
+```
+
+## 命令一览
+
+| 命令 | 作用 |
 | --- | --- |
-| 0 | 命令成功完成 |
-| 2 | 参数、清单或计划无效，或命中重复工单 |
-| 3 | 登录失效、找不到会话或页面来源不匹配 |
-| 4 | 工单不存在或不在当前用户提交的工单中 |
-| 5 | 网络、接口或本地操作失败，或提交结果不明 |
-| 6 | 查询或浏览器响应格式异常 |
-| 130 | 用户中断；POST 进行中被中断按结果不明处理 |
+| `zeus-cli auth login` | 打开登录窗口 |
+| `zeus-cli auth status` | 检查登录是否有效 |
+| `zeus-cli gitlab scan 目录 [--out 清单]` | 找出访问不到的仓库 |
+| `zeus-cli gitlab check --file 清单` | 只核对仓库，不生成申请 |
+| `zeus-cli gitlab apply --file 清单` | 预览申请 |
+| `zeus-cli gitlab apply --file 清单 --submit --plan 哈希` | 提交申请 |
+| `zeus-cli ticket list` | 查看我提交的工单 |
+| `zeus-cli ticket show 工单号` | 查看工单详情 |
 
-## 接口验证范围
+都可以加 `--format json` 输出 JSON，方便脚本或 AI 工具调用。
 
-实现以 [接口笔记](docs/api-notes.md) 的「复核更正」为准。本工具的测试使用假传输或假子进程。2026-12-10 已联机验证登录检查、应用列表、仓库校验、工单列表，并成功提交过一张含 29 个应用仓库的工单（无需额外的 CSRF 或认证头）。应用补查接口、工单详情、其它仓库条目的提交及审批完成后的状态尚未联机验证。仅在收到带有效工单 `id` 的成功响应时报告提交成功。
+## 常见问题
 
-```sh
-python3 -m pip install pytest
-python3 -m pytest -q
-PYTHONPATH=src python3 -m zeus_cli.main --help
+**提示登录失效，或没有打开的登录窗口**
+运行 `zeus-cli auth login` 重新登录，并确认窗口停在 Zeus 页面。
+
+**仓库显示“未迁移或不存在”**
+Zeus 上没有这个仓库，多半是还没迁移，或组名、项目名写错了。先核对名称，再找运维。
+
+**仓库显示“缺少负责人”**
+Zeus 找不到审批人，需要请运维给仓库加负责人。
+
+**想先申请能通过的那些**
+预览和提交都加上 `--skip-invalid`，没通过的会被跳过并列出来。
+
+**提示“结果不明”**
+先用 `zeus-cli ticket list` 看工单是否已经生成，确认没有再重新提交。工具不会自动重试。
+
+**扫描时提示清单已存在**
+工具不会覆盖已有文件，换个文件名即可。
+
+## 已知限制
+
+- 登录检查、仓库核对、应用仓库的提交和工单列表，已在 `tongdun` 租户下实际用过；其他租户没试过。
+- 不在 Zeus 应用列表里的仓库会按“其它仓库”申请，这类提交还没实际试过。
+- 不支持 Windows；Linux 没试过。
+
+## 开发
+
+```bash
+.venv/bin/pip install -e . pytest && .venv/bin/python -m pytest -q
 ```
+
+测试不会访问 Zeus。接口说明见 [docs/api-notes.md](docs/api-notes.md)。
+
+退出码：`0` 成功，`2` 参数、清单或计划有问题，`3` 登录失效，`4` 工单不存在，`5` 网络或接口失败、提交结果不明，`6` 响应格式异常，`130` 用户中断。

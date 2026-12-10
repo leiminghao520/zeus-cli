@@ -11,6 +11,8 @@ from zeus_cli.errors import AuthError, CliError, ConfigError, NetworkError, Resp
 
 ORIGIN = "https://zeus.tongdun.cn"
 FETCH_TIMEOUT_MS = 15000
+PROFILE_NAME = "zeus.tongdun.cn"
+SESSION_NAME = f"login-{PROFILE_NAME}"
 
 EVAL_SCRIPT = r"""
     if (location.origin !== params.origin) return {kind: "origin"};
@@ -105,11 +107,45 @@ class BrowserTransport:
         self.session = None
         self.user = None
 
-    def _run(self, command, timeout):
+    @property
+    def profile(self):
+        return self.home / ".playwright-cli-profiles" / PROFILE_NAME
+
+    def live_session(self):
+        """返回正在使用 Zeus 登录目录的浏览器会话名，没有则返回 None。"""
+        result = self._run(["playwright-cli", "list", "--all"], timeout=15)
+        if result.returncode:
+            raise CliError("无法读取 playwright-cli 的浏览器列表")
+        name = None
+        for line in result.stdout.splitlines():
+            if not line.startswith(" "):
+                match = re.match(r'- browser "(.+)":', line)
+                name = match[1] if match else None
+            elif name and line.strip() == f"- data-dir: {self.profile}":
+                return name
+        return None
+
+    def open_login(self):
+        """打开登录窗口；窗口已开着时返回 False。"""
+        if self.live_session():
+            return False
+        self.profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # 浏览器进程会继承输出管道，收集输出会一直等到关窗，所以丢弃输出。
+        result = self._run(
+            ["playwright-cli", f"-s={SESSION_NAME}", "open", ORIGIN, "--browser", "chrome",
+             "--headed", "--profile", str(self.profile)],
+            timeout=60, capture=False,
+        )
+        if result.returncode:
+            raise CliError("无法打开登录窗口，请确认已安装 Google Chrome")
+        return True
+
+    def _run(self, command, timeout, capture=True):
+        pipe = subprocess.PIPE if capture else subprocess.DEVNULL
         try:
             return self.runner(
-                command, cwd=self.home, capture_output=True, encoding="utf-8",
-                errors="replace", timeout=timeout, check=False,
+                command, cwd=self.home, stdout=pipe, stderr=pipe, stdin=subprocess.DEVNULL,
+                encoding="utf-8", errors="replace", timeout=timeout, check=False,
             )
         except subprocess.TimeoutExpired:
             raise NetworkError("浏览器命令超时") from None
@@ -118,11 +154,10 @@ class BrowserTransport:
 
     def _eval(self, **params):
         if self.session is None:
-            result = self._run(["agent-login", "--live", ORIGIN], timeout=5)
-            session = result.stdout.strip()
+            session = self.live_session()
             if not session:
-                raise AuthError("未找到已登录的 Zeus 浏览器会话")
-            if result.returncode or not re.fullmatch(r"[\w.-]+", session, re.ASCII):
+                raise AuthError("没有打开的 Zeus 登录窗口")
+            if not re.fullmatch(r"[\w.-]+", session, re.ASCII):
                 raise AuthError("无法确认 Zeus 浏览器会话")
             self.session = session
 
