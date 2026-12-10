@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from zeus_cli.api import ZeusAPI, ticket_view, valid_ticket_id
-from zeus_cli.apply import CHECK_LABELS, apply_manifest, validate_manifest
+from zeus_cli.apply import CHECK_LABELS, GIT_TYPE_LABELS, apply_manifest, validate_manifest
 from zeus_cli.config import load_manifest
 from zeus_cli.errors import AuthError, CliError, ConfigError
 from zeus_cli.scan import scan_repos
@@ -106,15 +106,20 @@ def render_text(result, args):
         return "\n".join(lines)
 
     rows = [
-        dict(row, maintainer="是" if row["maintainer"] else "否",
+        dict(row, git_type=GIT_TYPE_LABELS.get(row.get("git_type"), "-"),
+             maintainer="是" if row["maintainer"] else "否",
              status=CHECK_LABELS[row["status"]] + ("（已跳过）" if row.get("skipped") else ""))
         for row in result["items"]
     ]
     lines = table(
-        rows, ("application", "repo", "access", "maintainer", "validity", "status", "owner", "message"),
-        ("应用", "仓库", "权限", "维护者权限", "有效期", "校验结果", "负责人", "说明"),
+        rows, ("git_type", "application", "repo", "access", "maintainer", "validity", "status", "owner", "message"),
+        ("类型", "应用", "仓库", "权限", "维护者权限", "有效期", "校验结果", "负责人", "说明"),
     )
     lines.append(_summary(result["summary"], CHECK_LABELS))
+    no_owner_rows = [row for row in result["items"] if row["status"] == "no_owner"]
+    if no_owner_rows:
+        lines.append("待补录负责人（可发给运维）")
+        lines.extend(table(no_owner_rows, ("repo", "suggested_owner"), ("仓库", "旧租户参考负责人")))
     if args.action == "apply":
         lines.insert(0, f"申请理由　{result['reason']}")
         lines.append("计划哈希　" + (result["plan_hash"] or "未生成"))

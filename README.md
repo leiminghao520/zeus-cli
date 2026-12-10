@@ -21,7 +21,7 @@
 | Node.js 20 以上 | 运行 playwright-cli |
 | Git | 扫描和下载仓库 |
 
-然后依次运行（下载仓库需要先向作者要访问权限）：
+然后依次运行：
 
 ```bash
 npm install -g @playwright/cli@0.1.25
@@ -77,8 +77,10 @@ access: rw                     # rw 读写，r 只读
 validity: sixMonth             # sixMonth 六个月，threeMonth 三个月
 maintainer: false              # 是否申请 maintainer
 items:
-  - app/turing                 # 组名/项目名
+  - app/turing                 # 组名/项目名（自动识别应用仓库或其它仓库）
   - {repo: app/bifrost, access: r}   # 单独给某个仓库改权限
+  - {repo: app/example-api, application: example}  # 仓库名与应用名不同或重名时可显式指定
+  - {repo: ent/example-lib, git_type: normal}       # 可选强制指定类型：app 或 normal
 ```
 
 ### 3. 预览
@@ -142,7 +144,7 @@ git remote set-url origin https://gitlab.tongdun.com/app/turing.git
 Zeus 上没有这个仓库，多半是还没迁移，或组名、项目名写错了。先核对名称，再找运维。
 
 **仓库显示“缺少负责人”**
-Zeus 找不到审批人，需要请运维给仓库加负责人。
+Zeus 找不到审批人，需要请运维给仓库加负责人。对于“其它仓库”，通常是因为 `tongdun` 租户的仓库管理表尚未从旧租户 `xiaodun` 同步负责人；工具会自动反查 `xiaodun` 的原负责人并在结果中列出“待补录负责人”清单，可直接发给运维批量补录。
 
 **想先申请能通过的那些**
 预览和提交都加上 `--skip-invalid`，没通过的会被跳过并列出来。
@@ -156,7 +158,7 @@ Zeus 找不到审批人，需要请运维给仓库加负责人。
 ## 已知限制
 
 - 登录检查、仓库核对、应用仓库的提交和工单列表，已在 `tongdun` 租户下实际用过；其他租户没试过。
-- 不在 Zeus 应用列表里的仓库会按“其它仓库”申请，这类提交还没实际试过。
+- 不在 Zeus 应用列表里的仓库会按“其它仓库”申请。当前 `tongdun` 租户已配置负责人的“其它仓库”校验接口已实测通过；“其它仓库”的工单提交写接口仍待实测。
 - 不支持 Windows；Linux 没试过。
 
 ## 开发

@@ -17,6 +17,7 @@ REPO_PATTERN = re.compile(rf"{REPO_PART}(?:/{REPO_PART})+")
 class RepoItem:
     repo: str
     application: Optional[str]
+    git_type: Optional[str]
     access: str
     validity: str
     maintainer: bool
@@ -79,7 +80,7 @@ def load_manifest(path: Path) -> Manifest:
         context = f"第 {index} 条"
         if isinstance(value, str):
             value = {"repo": value}
-        if not isinstance(value, dict) or value.keys() - {"repo", "application", "access", "validity", "maintainer"}:
+        if not isinstance(value, dict) or value.keys() - {"repo", "application", "git_type", "access", "validity", "maintainer"}:
             raise ConfigError(f"{context}包含非法字段或结构")
         repo = value.get("repo")
         repo = repo.strip() if isinstance(repo, str) else repo
@@ -93,5 +94,10 @@ def load_manifest(path: Path) -> Manifest:
             not isinstance(application, str) or not re.fullmatch(REPO_PART, application)
         ):
             raise ConfigError(f"{context}的 application 必须为有效的应用名")
-        items.append(RepoItem(repo, application, *_options(value, context, defaults)))
+        git_type = value.get("git_type")
+        if "git_type" in value and git_type not in ("app", "normal"):
+            raise ConfigError(f"{context}的 git_type 必须为 app 或 normal")
+        if git_type == "normal" and application is not None:
+            raise ConfigError(f"{context}指定 git_type 为 normal 时不能同时填写 application")
+        items.append(RepoItem(repo, application, git_type, *_options(value, context, defaults)))
     return Manifest(reason.strip(), items)

@@ -12,17 +12,20 @@ from zeus_cli.transport import Response, User
 
 
 class FakeTransport:
-    def __init__(self, *, repo_responses=None, apps=(), app_details=None, pages=None, details=None, post=None):
+    def __init__(self, *, repo_responses=None, apps=(), app_details=None, pages=None, details=None,
+                 post=None, legacy_projects=None, user=None):
         self.repo_responses = repo_responses or {}
         self.apps = list(apps)
         self.app_details = app_details or {}
         self.pages = pages or {}
         self.details = details or {}
         self.post = post if post is not None else Response(201, {"id": 123})
+        self.legacy_projects = legacy_projects or {}
+        self.user = user or User("demo", "测试账号", "tongdun")
         self.calls = []
 
     def current_user(self):
-        return User("demo", "测试账号", "tongdun")
+        return self.user
 
     def request(self, method, path, *, query, body=None, allow_write=False):
         self.calls.append((method, path, query, body, allow_write))
@@ -38,6 +41,17 @@ class FakeTransport:
             return Response(200, {"results": self.app_details[query["name"]]})
         if path == "/ticket/git_repo/":
             return self.repo_responses.get(query["repo"], Response(200, {"principal": "负责人甲", "leader": ""}))
+        if path == "/ticket/gitlab/projects":
+            key = (query.get("group"), query.get("project"))
+            repo = f"{query.get('group')}/{query.get('project')}"
+            entry = self.legacy_projects.get(key, self.legacy_projects.get(repo))
+            if isinstance(entry, Exception):
+                raise entry
+            if isinstance(entry, Response):
+                return entry
+            if entry is not None:
+                return Response(200, entry)
+            return Response(200, {"count": 0, "results": []})
         if path == TICKETS:
             return Response(200, self.pages.get(query["page"], {"results": [], "next": None}))
         if path.startswith(TICKETS):
@@ -225,3 +239,124 @@ def test_ticket_status_translation_and_owner_filter(capsys):
     detail = json.loads(capsys.readouterr().out)
     assert detail["auths"] == [{"repo": "app/turing"}]
     assert main(["ticket", "show", "52"], transport=transport) == 4
+
+
+def test_app_reverse_lookup_when_name_differs_from_repo(tmp_path, capsys):
+    path = tmp_path / "repos.yml"
+    path.write_text("reason: 测试\nitems:\n  - app/demo-service-api\n", encoding="utf-8")
+    transport = FakeTransport(apps=[{"name": "demo-service", "repo": "demo-service-api", "entity": "xiaodun"}])
+    assert main(["gitlab", "check", "--file", str(path)], transport=transport) == 0
+    out = capsys.readouterr().out
+    assert "应用仓库" in out
+    assert "demo-service" in out
+    git_repo_calls = [call[2] for call in transport.calls if call[1] == "/ticket/git_repo/"]
+    assert git_repo_calls == [
+        {"repo": "app/demo-service-api", "application": "demo-service", "application_tenant": "xiaodun", "tenant": "tongdun"}
+    ]
+
+
+def test_app_reverse_lookup_conflict_and_explicit_application(tmp_path, capsys):
+    path = tmp_path / "repos.yml"
+    path.write_text("reason: 测试\nitems:\n  - app/shared-repo\n", encoding="utf-8")
+    apps = [
+        {"name": "app-b", "repo": "shared-repo", "entity": "xiaodun"},
+        {"name": "app-a", "repo": "shared-repo", "entity": "xiaodun"},
+    ]
+    transport = FakeTransport(apps=apps)
+    assert apply(path, transport) == 2
+    result = json.loads(capsys.readouterr().out)
+    row = result["items"][0]
+    assert row["status"] == "error"
+    assert "app-a" in row["message"] and "app-b" in row["message"]
+    assert not any(call[1] == "/ticket/git_repo/" for call in transport.calls)
+
+    path.write_text("reason: 测试\nitems:\n  - {repo: app/shared-repo, application: app-b}\n", encoding="utf-8")
+    transport = FakeTransport(apps=apps)
+    assert apply(path, transport) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["items"][0]["status"] == "ok"
+    assert result["items"][0]["application"] == "app-b"
+
+
+def test_explicit_git_type_normal_and_app(tmp_path, capsys):
+    path = tmp_path / "repos.yml"
+    path.write_text("reason: 测试\nitems:\n  - {repo: app/turing, git_type: normal}\n", encoding="utf-8")
+    transport = FakeTransport(apps=[{"name": "turing", "repo": "turing", "entity": "xiaodun"}])
+    assert main(["gitlab", "check", "--file", str(path)], transport=transport) == 0
+    out = capsys.readouterr().out
+    assert "其它仓库" in out
+    assert not any(call[1] == "/cmdb/TdApp/tdapp_detail/" for call in transport.calls)
+    assert [call[2] for call in transport.calls if call[1] == "/ticket/git_repo/"] == [
+        {"repo": "app/turing", "tenant": "tongdun"}
+    ]
+
+    assert apply(path, transport) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["items"][0]["git_type"] == "normal"
+
+    path.write_text("reason: 测试\nitems:\n  - {repo: module/missing, git_type: app}\n", encoding="utf-8")
+    transport = FakeTransport(apps=[{"name": "turing", "repo": "turing", "entity": "xiaodun"}])
+    assert apply(path, transport) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["items"][0]["status"] == "error"
+    assert result["items"][0]["git_type"] == "app"
+    assert not any(call[1] == "/ticket/git_repo/" for call in transport.calls)
+
+
+@pytest.mark.parametrize("content", [
+    "reason: 测试\nitems: [{repo: app/turing, git_type: invalid}]",
+    "reason: 测试\nitems: [{repo: app/turing, git_type: normal, application: turing}]",
+])
+def test_invalid_git_type_manifest_rejected(tmp_path, capsys, content):
+    path = tmp_path / "repos.yml"
+    path.write_text(content, encoding="utf-8")
+    assert apply(path, None) == 2
+    assert capsys.readouterr().err
+
+
+def test_no_owner_lookup_legacy_owner_and_degradation(tmp_path, capsys):
+    path = tmp_path / "repos.yml"
+    path.write_text(
+        "reason: 测试\nitems:\n  - internal/demo-repo\n  - module/mismatch\n  - module/fail\n",
+        encoding="utf-8",
+    )
+    transport = FakeTransport(
+        repo_responses={
+            "internal/demo-repo": Response(500, {"detail": "无法查到仓库对应的负责人"}),
+            "module/mismatch": Response(500, {"detail": "无法查到仓库对应的负责人"}),
+            "module/fail": Response(200, {"principal": ""}),
+        },
+        legacy_projects={
+            ("internal", "demo-repo"): {"count": 1, "results": [
+                {"group": "internal", "project": "demo-repo", "principal": '["legacy.owner"]'}
+            ]},
+            ("module", "mismatch"): {"count": 1, "results": [
+                {"group": "other", "project": "mismatch", "principal": '["someone"]'}
+            ]},
+            ("module", "fail"): NetworkError("超时"),
+        },
+    )
+    assert main(["gitlab", "check", "--file", str(path)], transport=transport) == 0
+    out = capsys.readouterr().out
+    assert "待补录负责人（可发给运维）" in out
+    assert "legacy.owner" in out
+
+    assert apply(path, transport) == 2
+    result = json.loads(capsys.readouterr().out)
+    rows = {row["repo"]: row for row in result["items"]}
+    assert rows["internal/demo-repo"]["status"] == "no_owner"
+    assert rows["internal/demo-repo"]["suggested_owner"] == "legacy.owner"
+    assert rows["module/mismatch"]["status"] == "no_owner"
+    assert rows["module/mismatch"]["suggested_owner"] is None
+    assert rows["module/fail"]["status"] == "no_owner"
+    assert rows["module/fail"]["suggested_owner"] is None
+
+    # 当用户已在 xiaodun 租户时，不重复查 xiaodun 旧租户项目表。
+    xiaodun_transport = FakeTransport(
+        user=User("demo", "测试账号", "xiaodun"),
+        repo_responses={"internal/demo-repo": Response(500, {"detail": "无法查到仓库对应的负责人"})},
+    )
+    path.write_text("reason: 测试\nitems:\n  - internal/demo-repo\n", encoding="utf-8")
+    assert apply(path, xiaodun_transport) == 2
+    capsys.readouterr()
+    assert not any(call[1] == "/ticket/gitlab/projects" for call in xiaodun_transport.calls)

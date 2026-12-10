@@ -92,3 +92,4 @@ playwright-cli -s=会话名 eval 'async () => { const u = new URL("/ticket/ticke
 - 校验结果三类：200 且有 principal（可申请）、404 gitlab_repo_not_found（未迁移或不存在）、500 无负责人（需运维先加负责人）。
 - `/ticket/git_repo/` 返回 JSON，但 Content-Type 是 `text/html`，不能凭类型判断为登录页。
 - `POST /ticket/tickets/` 已实测（29 个应用仓库条目）：同源请求携带浏览器登录态即可，无需额外 CSRF 或认证头，响应含工单 `id`；提交后列表中的状态为 `APPROVING`。上文“提交未实测”、工单列表“无法实证单条字段”的说法以本条为准；其它仓库条目仍未实测。
+- 其它仓库复核补充（2026-12-10）：`/ticket/gitlab/projects?tenant=tongdun` 仅返回 2 条记录，而 `tenant=xiaodun` 返回 4458 条，传 `tenant=all` 返回 HTTP 400（`tenant must be xiaodun or tongdun`）。对已在 `tongdun` 配置负责人的 `ent/<示例仓库>` 请求 `GET /ticket/git_repo/?repo=ent/<示例仓库>&tenant=tongdun` 返回 HTTP 200 及负责人与类别等级字段。非应用组仓库若硬传同名 `application` 参数，服务端返回 HTTP 400（`所选应用与 GitLab 仓库地址不匹配`）。

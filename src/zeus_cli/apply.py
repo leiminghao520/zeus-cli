@@ -15,6 +15,7 @@ from zeus_cli.api import get_json
 from zeus_cli.errors import AuthError, CliError, ConfigError, NetworkError, ResponseError, UnknownSubmission
 
 CHECK_LABELS = {"ok": "通过", "not_found": "未迁移或不存在", "no_owner": "缺少负责人", "error": "校验错误"}
+GIT_TYPE_LABELS = {"app": "应用仓库", "normal": "其它仓库"}
 _MISSING = object()
 
 
@@ -48,7 +49,27 @@ class Applications:
             )
         return self.details[name]
 
+    def _resolve_app(self, app, *, allow_detail):
+        project = _optional_string(app.get("repo"))
+        group = "app" if self.api.user.tenantId == "tongdun" else _optional_string(app.get("repo_group"))
+        detail = {}
+        if allow_detail and not (group and project):
+            detail = self._detail(app["name"])
+            project = project or _optional_string(detail.get("repo"))
+            group = group or _optional_string(detail.get("repo_group"))
+        tenant = next(
+            (value for source in (app, detail) for key in ("owner__tenant", "entity")
+             if (value := _optional_string(source.get(key)))),
+            None,
+        )
+        # 补查后仍有仓库名但缺少组名时，按前端逻辑用所属租户兜底。
+        if allow_detail and project and not group:
+            group = "tongdun" if tenant == "tongdun" else "app"
+        return (f"{group}/{project}" if group and project else None), tenant
+
     def match(self, item):
+        if item.git_type == "normal":
+            return "", None
         if self.apps is None:
             if self.load_error is not None:
                 raise self.load_error
@@ -57,37 +78,104 @@ class Applications:
             except CliError as exc:
                 self.load_error = exc
                 raise
-        name = item.application or item.repo.rsplit("/", 1)[-1]
-        for app in self.apps:
-            if app.get("name") != name:
-                continue
-            project = _optional_string(app.get("repo"))
-            group = "app" if self.api.user.tenantId == "tongdun" else _optional_string(app.get("repo_group"))
-            detail = {}
-            if not (group and project):
-                detail = self._detail(name)
-                project = project or _optional_string(detail.get("repo"))
-                group = group or _optional_string(detail.get("repo_group"))
-            if group and project and f"{group}/{project}" == item.repo:
-                tenant = next(
-                    (value for source in (app, detail) for key in ("owner__tenant", "entity")
-                     if (value := _optional_string(source.get(key)))),
-                    None,
-                )
-                return name, tenant
         if item.application:
+            for app in self.apps:
+                if app.get("name") != item.application:
+                    continue
+                resolved_repo, tenant = self._resolve_app(app, allow_detail=True)
+                if resolved_repo == item.repo:
+                    return app["name"], tenant
             raise ConfigError("指定的应用与清单中的仓库地址不匹配")
+
+        project_name = item.repo.rsplit("/", 1)[-1]
+        for app in self.apps:
+            if app.get("name") != project_name:
+                continue
+            resolved_repo, tenant = self._resolve_app(app, allow_detail=True)
+            if resolved_repo == item.repo:
+                return app["name"], tenant
+
+        # 第一轮按应用名未命中时，按仓库名回退反查，避免 name != repo 的应用被误判为其它仓库。
+        matches = {}
+        for app in self.apps:
+            app_name = _optional_string(app.get("name"))
+            if not app_name or app_name == project_name or _optional_string(app.get("repo")) != project_name:
+                continue
+            resolved_repo, tenant = self._resolve_app(app, allow_detail=False)
+            if resolved_repo == item.repo and app_name not in matches:
+                matches[app_name] = tenant
+        if len(matches) == 1:
+            return next(iter(matches.items()))
+        if len(matches) > 1:
+            names = ", ".join(sorted(matches))
+            raise ConfigError(f"仓库对应多个应用（{names}），请在清单中用 application 指定")
+        if item.git_type == "app":
+            raise ConfigError("未在 Zeus 应用列表中找到匹配该仓库的应用")
         return "", None
+
+
+def _parse_principals(value):
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            try:
+                value = json.loads(text)
+            except ValueError:
+                return None
+        else:
+            return text
+    if not isinstance(value, list):
+        return None
+    names = list(dict.fromkeys(
+        item.strip() for item in value if isinstance(item, str) and item.strip()
+    ))
+    return ", ".join(names) if names else None
+
+
+def _lookup_legacy_owner(api, repo):
+    # 当前不在 xiaodun 租户时，只读反查旧租户仓库管理表中的原负责人作为补录参考。
+    if api.user.tenantId == "xiaodun" or repo.count("/") != 1:
+        return None
+    group, project = repo.split("/", 1)
+    try:
+        response = api.get("/ticket/gitlab/projects", tenant="xiaodun", group=group, project=project)
+    except AuthError:
+        raise
+    except CliError:
+        return None
+    if response.status != 200 or response.invalid_json or not isinstance(response.body, dict):
+        return None
+    results = response.body.get("results")
+    if not isinstance(results, list):
+        return None
+    for entry in results:
+        if isinstance(entry, dict) and entry.get("group") == group and entry.get("project") == project:
+            return _parse_principals(entry.get("principal"))
+    return None
+
+
+def _no_owner_row(api, row, repo):
+    suggested = _lookup_legacy_owner(api, repo)
+    if suggested:
+        row["suggested_owner"] = suggested
+        message = f"请先联系运维设置仓库负责人（旧租户 xiaodun 原负责人：{suggested}）"
+    else:
+        message = "请先联系运维设置仓库负责人"
+    return dict(row, status="no_owner", message=message), None
 
 
 def _check_item(api, applications, item, reason):
     row = {
+        "git_type": item.git_type or ("app" if item.application else "normal"),
         "repo": item.repo, "application": item.application or "", "access": item.access,
-        "validity": item.validity, "maintainer": item.maintainer, "owner": None,
+        "validity": item.validity, "maintainer": item.maintainer, "owner": None, "suggested_owner": None,
     }
     try:
         name, tenant = applications.match(item)
         row["application"] = name
+        row["git_type"] = "app" if name else "normal"
         query = {"repo": item.repo}
         if name:
             query["application"] = name
@@ -106,13 +194,13 @@ def _check_item(api, applications, item, reason):
         message = " ".join(value for key in ("message", "msg", "detail", "error", "error_message", "error_msg")
                            if isinstance(value := data.get(key), str))
         if "负责人" in message or data.get("code") == "gitlab_repo_no_owner":
-            return dict(row, status="no_owner", message="请先联系运维设置仓库负责人"), None
+            return _no_owner_row(api, row, item.repo)
     if response.status != 200 or response.invalid_json or not isinstance(response.body, dict):
         return dict(row, status="error", message=f"无法校验仓库（HTTP {response.status}）"), None
 
     owner = _optional_string(data.get("principal"))
     if not owner:
-        return dict(row, status="no_owner", message="请先联系运维设置仓库负责人"), None
+        return _no_owner_row(api, row, item.repo)
     auth = {
         "git_type": "app" if name else "normal", "application": name, "repo": item.repo,
         "type": item.access, "maintainer": "yes" if item.maintainer else "no",
